@@ -15,6 +15,7 @@ dependencies = [
     "python-multipart>=0.0.22",
     "aiofiles>=25.1.0",
     "pypdf>=5.0.0",
+    "openpyxl>=3.1.0",
     "pywinpty>=2.0.0; sys_platform == 'win32'",
 ]
 

@@ -17,7 +17,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 from xml.etree import ElementTree
 
 import mimetypes
@@ -28,6 +28,11 @@ from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
+
+try:
+    from openpyxl import load_workbook
+except ImportError:  # pragma: no cover - dependency optional at import time
+    load_workbook = None
 
 from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_TERMINAL, EXECUTE_TIMEOUT, LOG_DIR, MAX_TERMINAL_SESSIONS, TERMINAL_TERM
 from open_terminal.runner import PipeRunner, ProcessRunner, create_runner
@@ -190,6 +195,41 @@ class ReplaceRequest(BaseModel):
     )
 
 
+class SheetReadRequest(BaseModel):
+    path: str = Field(..., description="Path to spreadsheet file (.csv, .tsv, .xlsx).")
+    sheet: Optional[str] = Field(
+        None,
+        description="Sheet name for .xlsx files. Defaults to the active sheet.",
+    )
+
+
+class SheetReadCellRequest(SheetReadRequest):
+    cell: str = Field(..., description="Cell reference, e.g. A1 or AA10.")
+
+
+class SheetReadRowRequest(SheetReadRequest):
+    row: int = Field(..., ge=1, description="1-indexed row number.")
+
+
+class SheetReadColumnRequest(SheetReadRequest):
+    column: str = Field(..., description="Column letters, e.g. A or AA.")
+
+
+class SheetReadRangeRequest(SheetReadRequest):
+    range: str = Field(..., description="Range reference, e.g. A1:C5.")
+
+
+class SheetFilterRowsRequest(SheetReadRequest):
+    condition: dict[str, Any] = Field(
+        ...,
+        description=(
+            "JSON condition using column letters. Supports groups: "
+            "{'op':'and'|'or','conditions':[...]} and predicates: "
+            "{'column':'A','operator':'equals', 'value':'text'}"
+        ),
+    )
+
+
 def _detect_preview_kind(path: str, mime: str) -> str:
     ext = os.path.splitext(path)[1].lower()
     if ext in {".pdf", ".docx", ".pptx", ".doc", ".ppt"}:
@@ -239,10 +279,59 @@ def _column_label(index: int) -> str:
     return label
 
 
+def _column_index_from_label(column: str) -> int:
+    """Convert Excel column letters (A, B, AA) to zero-based index."""
+    normalized = column.strip().upper()
+    if not normalized or not normalized.isalpha():
+        raise ValueError(f"Invalid column label: {column!r}")
+
+    index = 0
+    for letter in normalized:
+        index = index * 26 + (ord(letter) - 64)
+    return index - 1
+
+
+def _parse_cell_reference(cell_ref: str) -> tuple[int, int]:
+    """Parse A1-style reference into (row_index, col_index)."""
+    match = re.fullmatch(r"\$?([A-Za-z]+)\$?(\d+)", cell_ref.strip())
+    if not match:
+        raise ValueError(f"Invalid cell reference: {cell_ref!r}")
+
+    column_label, row_label = match.groups()
+    row_index = int(row_label) - 1
+    if row_index < 0:
+        raise ValueError(f"Invalid row number in cell reference: {cell_ref!r}")
+    return row_index, _column_index_from_label(column_label)
+
+
+def _parse_range_reference(range_ref: str) -> tuple[int, int, int, int]:
+    """Parse A1:C3-style range into start/end indexes (inclusive)."""
+    parts = [part.strip() for part in range_ref.split(":")]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid range reference: {range_ref!r}")
+
+    start_row, start_col = _parse_cell_reference(parts[0])
+    end_row, end_col = _parse_cell_reference(parts[1])
+    if end_row < start_row or end_col < start_col:
+        raise ValueError("Range end must be below and to the right of range start")
+    return start_row, start_col, end_row, end_col
+
+
 def _truncate_cell(value: str, limit: int) -> str:
     if len(value) <= limit:
         return value
     return value[:limit] + "..."
+
+
+def _render_markdown_table(headers: list[str], rows: list[list[str]]) -> str:
+    """Render a markdown table from headers and row values."""
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
 
 
 def _render_sheet_preview_markdown(
@@ -271,7 +360,7 @@ def _render_sheet_preview_markdown(
         return hint + "\n\n_Empty sheet._"
 
     header = ["#"] + [_column_label(i) for i in range(columns_to_show)]
-    markdown_lines = [hint, "", "| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * len(header)) + " |"]
+    table_rows: list[list[str]] = []
 
     for row_index in range(rows_to_show):
         row = rows[row_index]
@@ -279,11 +368,9 @@ def _render_sheet_preview_markdown(
         for col_index in range(columns_to_show):
             raw_value = row[col_index] if col_index < len(row) else ""
             rendered_cells.append(_truncate_cell(str(raw_value), cell_preview_char_limit))
-        markdown_lines.append(
-            "| " + " | ".join([str(row_index + 1)] + rendered_cells) + " |"
-        )
+        table_rows.append([str(row_index + 1)] + rendered_cells)
 
-    return "\n".join(markdown_lines)
+    return "\n".join([hint, "", _render_markdown_table(header, table_rows)])
 
 
 def _extract_pdf_pages(path: str) -> list[str]:
@@ -344,18 +431,148 @@ def _render_document_preview_markdown(pages: list[str], char_limit: int) -> str:
 
 
 def _cell_reference_to_indices(cell_ref: str) -> tuple[int, int]:
-    letters = ""
-    numbers = ""
-    for char in cell_ref:
-        if char.isalpha():
-            letters += char
-        elif char.isdigit():
-            numbers += char
+    return _parse_cell_reference(cell_ref)
 
-    column_index = 0
-    for letter in letters:
-        column_index = column_index * 26 + (ord(letter.upper()) - 64)
-    return int(numbers) - 1, column_index - 1
+
+def _load_sheet_rows(path: str, sheet_name: Optional[str]) -> tuple[str, list[list[str]]]:
+    """Load rows from CSV/TSV/XLSX and return (sheet_name, rows)."""
+    extension = os.path.splitext(path)[1].lower()
+    if extension in {".csv", ".tsv"}:
+        delimiter = "\t" if extension == ".tsv" else ","
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            rows = [row for row in csv.reader(f, delimiter=delimiter)]
+        return "Sheet1", rows
+
+    if extension == ".xlsx":
+        if load_workbook is None:
+            raise RuntimeError("Spreadsheet support for .xlsx requires openpyxl")
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        target_sheet = workbook[sheet_name] if sheet_name else workbook.active
+        rows: list[list[str]] = []
+        for row in target_sheet.iter_rows(values_only=True):
+            rows.append(["" if value is None else str(value) for value in row])
+        return target_sheet.title, rows
+
+    raise ValueError("Unsupported spreadsheet format. Use .csv, .tsv, or .xlsx")
+
+
+def _get_cell(rows: list[list[str]], row_index: int, col_index: int) -> str:
+    if row_index < 0 or col_index < 0:
+        return ""
+    if row_index >= len(rows):
+        return ""
+    row = rows[row_index]
+    if col_index >= len(row):
+        return ""
+    return row[col_index]
+
+
+def _evaluate_filter_condition(condition: dict[str, Any], rows: list[list[str]], row_index: int) -> bool:
+    op = condition.get("op")
+    if op == "and":
+        return all(_evaluate_filter_condition(child, rows, row_index) for child in condition["conditions"])
+    if op == "or":
+        return any(_evaluate_filter_condition(child, rows, row_index) for child in condition["conditions"])
+    if op == "not":
+        return not _evaluate_filter_condition(condition["condition"], rows, row_index)
+
+    cell_value = _get_cell(rows, row_index, _column_index_from_label(condition["column"]))
+    operator = condition["operator"]
+    target = str(condition.get("value", ""))
+
+    if operator == "equals":
+        return cell_value == target
+    if operator == "not_equals":
+        return cell_value != target
+    if operator == "contains":
+        return target in cell_value
+    if operator == "starts_with":
+        return cell_value.startswith(target)
+    if operator == "ends_with":
+        return cell_value.endswith(target)
+    if operator == "is_empty":
+        return cell_value == ""
+    if operator == "not_empty":
+        return cell_value != ""
+
+    try:
+        left = float(cell_value)
+        right = float(target)
+    except ValueError:
+        return False
+
+    if operator == "gt":
+        return left > right
+    if operator == "gte":
+        return left >= right
+    if operator == "lt":
+        return left < right
+    if operator == "lte":
+        return left <= right
+    return False
+
+
+def _validate_filter_condition(condition: Any, path: str = "condition"):
+    """Validate filter condition schema with explicit, user-facing errors."""
+    if not isinstance(condition, dict):
+        raise HTTPException(status_code=400, detail=f"{path} must be a JSON object")
+
+    if "op" in condition:
+        op = condition["op"]
+        if op not in {"and", "or", "not"}:
+            raise HTTPException(status_code=400, detail=f"{path}.op must be one of: and, or, not")
+
+        if op in {"and", "or"}:
+            allowed_keys = {"op", "conditions"}
+            if set(condition.keys()) != allowed_keys:
+                raise HTTPException(status_code=400, detail=f"{path} must contain exactly: op, conditions")
+            children = condition["conditions"]
+            if not isinstance(children, list) or not children:
+                raise HTTPException(status_code=400, detail=f"{path}.conditions must be a non-empty array")
+            for idx, child in enumerate(children):
+                _validate_filter_condition(child, f"{path}.conditions[{idx}]")
+            return
+
+        allowed_keys = {"op", "condition"}
+        if set(condition.keys()) != allowed_keys:
+            raise HTTPException(status_code=400, detail=f"{path} must contain exactly: op, condition")
+        _validate_filter_condition(condition["condition"], f"{path}.condition")
+        return
+
+    required = {"column", "operator"}
+    if not required.issubset(condition.keys()):
+        raise HTTPException(status_code=400, detail=f"{path} predicate must include column and operator")
+    allowed_predicate_keys = {"column", "operator", "value"}
+    unknown = set(condition.keys()) - allowed_predicate_keys
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"{path} has unsupported keys: {', '.join(sorted(unknown))}")
+
+    try:
+        _column_index_from_label(str(condition["column"]))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{path}.column error: {exc}")
+
+    operator = condition["operator"]
+    operators_requiring_value = {
+        "equals",
+        "not_equals",
+        "contains",
+        "starts_with",
+        "ends_with",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+    }
+    operators_without_value = {"is_empty", "not_empty"}
+    supported = operators_requiring_value | operators_without_value
+    if operator not in supported:
+        raise HTTPException(status_code=400, detail=f"{path}.operator is not supported: {operator}")
+
+    if operator in operators_requiring_value and "value" not in condition:
+        raise HTTPException(status_code=400, detail=f"{path}.value is required for operator {operator}")
+    if operator in operators_without_value and "value" in condition:
+        raise HTTPException(status_code=400, detail=f"{path}.value is not allowed for operator {operator}")
 
 
 def _extract_xlsx_sheets(
@@ -861,6 +1078,186 @@ async def preview_file(
         status_code=415,
         detail=f"Unsupported file type for preview: {mime}",
     )
+
+
+@app.post(
+    "/sheets/read_cell",
+    summary="Read one spreadsheet cell",
+    description="Read the full, untruncated value from a single cell in a CSV/TSV/XLSX file.",
+    dependencies=[Depends(verify_api_key)],
+)
+async def read_sheet_cell(request: SheetReadCellRequest):
+    target = os.path.abspath(request.path)
+    if not await aiofiles.os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    try:
+        sheet_name, rows = await asyncio.to_thread(_load_sheet_rows, target, request.sheet)
+        row_index, col_index = _parse_cell_reference(request.cell)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Sheet not found: {request.sheet}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    value = _get_cell(rows, row_index, col_index)
+    return {
+        "path": target,
+        "sheet": sheet_name,
+        "cell": request.cell.upper(),
+        "value": value,
+    }
+
+
+@app.post(
+    "/sheets/read_row",
+    summary="Read one spreadsheet row",
+    dependencies=[Depends(verify_api_key)],
+)
+async def read_sheet_row(
+    request: SheetReadRowRequest,
+    cell_preview_char_limit: int = Query(80, ge=1, le=2000),
+):
+    target = os.path.abspath(request.path)
+    if not await aiofiles.os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    try:
+        sheet_name, rows = await asyncio.to_thread(_load_sheet_rows, target, request.sheet)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Sheet not found: {request.sheet}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    row_index = request.row - 1
+    row = rows[row_index] if 0 <= row_index < len(rows) else []
+    headers = ["#"] + [_column_label(i) for i in range(len(row))]
+    table = _render_markdown_table(
+        headers,
+        [[str(request.row)] + [_truncate_cell(value, cell_preview_char_limit) for value in row]],
+    ) if row else "_Row is empty._"
+    return {"path": target, "sheet": sheet_name, "row": request.row, "markdown": table}
+
+
+@app.post(
+    "/sheets/read_column",
+    summary="Read one spreadsheet column",
+    dependencies=[Depends(verify_api_key)],
+)
+async def read_sheet_column(
+    request: SheetReadColumnRequest,
+    cell_preview_char_limit: int = Query(80, ge=1, le=2000),
+):
+    target = os.path.abspath(request.path)
+    if not await aiofiles.os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    try:
+        sheet_name, rows = await asyncio.to_thread(_load_sheet_rows, target, request.sheet)
+        col_index = _column_index_from_label(request.column)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Sheet not found: {request.sheet}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    entries = []
+    for row_index in range(len(rows)):
+        entries.append([
+            str(row_index + 1),
+            _truncate_cell(_get_cell(rows, row_index, col_index), cell_preview_char_limit),
+        ])
+    markdown = _render_markdown_table(["#", request.column.upper()], entries) if entries else "_Column is empty._"
+    return {"path": target, "sheet": sheet_name, "column": request.column.upper(), "markdown": markdown}
+
+
+@app.post(
+    "/sheets/read_range",
+    summary="Read a spreadsheet range",
+    dependencies=[Depends(verify_api_key)],
+)
+async def read_sheet_range(
+    request: SheetReadRangeRequest,
+    cell_preview_char_limit: int = Query(80, ge=1, le=2000),
+):
+    target = os.path.abspath(request.path)
+    if not await aiofiles.os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    try:
+        sheet_name, rows = await asyncio.to_thread(_load_sheet_rows, target, request.sheet)
+        start_row, start_col, end_row, end_col = _parse_range_reference(request.range)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Sheet not found: {request.sheet}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    headers = ["#"] + [_column_label(col) for col in range(start_col, end_col + 1)]
+    rendered_rows: list[list[str]] = []
+    for row_index in range(start_row, end_row + 1):
+        values = [
+            _truncate_cell(_get_cell(rows, row_index, col_index), cell_preview_char_limit)
+            for col_index in range(start_col, end_col + 1)
+        ]
+        rendered_rows.append([str(row_index + 1)] + values)
+
+    return {
+        "path": target,
+        "sheet": sheet_name,
+        "range": request.range.upper(),
+        "markdown": _render_markdown_table(headers, rendered_rows),
+    }
+
+
+@app.post(
+    "/sheets/filter_rows",
+    summary="Filter spreadsheet rows with JSON conditions",
+    description="Filter rows using JSON conditions over column letters (A, B, AA), not header names.",
+    dependencies=[Depends(verify_api_key)],
+)
+async def filter_sheet_rows(
+    request: SheetFilterRowsRequest,
+    cell_preview_char_limit: int = Query(80, ge=1, le=2000),
+):
+    target = os.path.abspath(request.path)
+    if not await aiofiles.os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    _validate_filter_condition(request.condition)
+
+    try:
+        sheet_name, rows = await asyncio.to_thread(_load_sheet_rows, target, request.sheet)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Sheet not found: {request.sheet}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    max_columns = max((len(row) for row in rows), default=0)
+    headers = ["#"] + [_column_label(i) for i in range(max_columns)]
+    matched_rows: list[list[str]] = []
+    for row_index in range(len(rows)):
+        if _evaluate_filter_condition(request.condition, rows, row_index):
+            values = [
+                _truncate_cell(_get_cell(rows, row_index, col_index), cell_preview_char_limit)
+                for col_index in range(max_columns)
+            ]
+            matched_rows.append([str(row_index + 1)] + values)
+
+    markdown = _render_markdown_table(headers, matched_rows) if matched_rows else "_No rows matched the condition._"
+    return {
+        "path": target,
+        "sheet": sheet_name,
+        "matched_rows": len(matched_rows),
+        "markdown": markdown,
+    }
 
 
 @app.get(

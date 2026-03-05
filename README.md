@@ -103,6 +103,13 @@ Admins can configure Open Terminal connections for their users from the admin pa
 
 For isolated, per-user terminal containers, see **[Terminals](https://github.com/open-webui/terminals)**, which requires an enterprise license for production use.
 
+
+## Spreadsheet Endpoint Notes
+
+The `/sheets/*` endpoints support `.csv`, `.tsv`, and `.xlsx` files. Legacy `.xls` is not supported.
+
+For `/sheets/filter_rows`, conditions must be JSON and use Excel column letters (for example `A`, `B`, `AA`) instead of header names.
+
 ## API Docs
 
 Full interactive API documentation is available at [http://localhost:8000/docs](http://localhost:8000/docs) once your instance is running.
