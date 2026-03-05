@@ -1,4 +1,5 @@
 import asyncio
+import csv
 from importlib.metadata import version as _pkg_version
 import fnmatch
 import json
@@ -11,11 +12,15 @@ import re
 import shutil
 import signal
 import socket
+import zipfile
 import sys
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Optional
+from xml.etree import ElementTree
+
+import mimetypes
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -184,6 +189,245 @@ class ReplaceRequest(BaseModel):
         description="List of find-and-replace operations to apply sequentially.",
     )
 
+
+def _detect_preview_kind(path: str, mime: str) -> str:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in {".pdf", ".docx", ".pptx", ".doc", ".ppt"}:
+        return "document"
+    if ext in {".csv", ".tsv", ".xlsx", ".xls"}:
+        return "sheet"
+    if mime.startswith("text/"):
+        return "text"
+    if ext in {
+        ".py",
+        ".js",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".json",
+        ".md",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".xml",
+        ".html",
+        ".css",
+        ".sh",
+        ".sql",
+        ".go",
+        ".rs",
+        ".java",
+        ".c",
+        ".cpp",
+    }:
+        return "text"
+    return "unsupported"
+
+
+def _render_text_preview_markdown(content: str, char_limit: int) -> str:
+    snippet = content[:char_limit]
+    numbered_lines = [f"{i} | {line}" for i, line in enumerate(snippet.splitlines(), 1)]
+    return "```text\n" + "\n".join(numbered_lines) + "\n```"
+
+
+def _column_label(index: int) -> str:
+    label = ""
+    current = index + 1
+    while current > 0:
+        current, remainder = divmod(current - 1, 26)
+        label = chr(65 + remainder) + label
+    return label
+
+
+def _truncate_cell(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "..."
+
+
+def _render_sheet_preview_markdown(
+    sheet_name: str,
+    rows: list[list[str]],
+    preview_rows: int,
+    preview_columns: int,
+    cell_preview_char_limit: int,
+    actual_rows: Optional[int] = None,
+    actual_columns: Optional[int] = None,
+) -> str:
+    actual_rows = len(rows) if actual_rows is None else actual_rows
+    actual_columns = (
+        max((len(row) for row in rows), default=0)
+        if actual_columns is None
+        else actual_columns
+    )
+    rows_to_show = min(preview_rows, actual_rows)
+    columns_to_show = min(preview_columns, actual_columns)
+
+    hint = (
+        f"**{sheet_name}** - showing first {preview_rows * preview_columns} cells "
+        f"({actual_rows} x {actual_columns} total)"
+    )
+    if rows_to_show == 0 or columns_to_show == 0:
+        return hint + "\n\n_Empty sheet._"
+
+    header = ["#"] + [_column_label(i) for i in range(columns_to_show)]
+    markdown_lines = [hint, "", "| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * len(header)) + " |"]
+
+    for row_index in range(rows_to_show):
+        row = rows[row_index]
+        rendered_cells = []
+        for col_index in range(columns_to_show):
+            raw_value = row[col_index] if col_index < len(row) else ""
+            rendered_cells.append(_truncate_cell(str(raw_value), cell_preview_char_limit))
+        markdown_lines.append(
+            "| " + " | ".join([str(row_index + 1)] + rendered_cells) + " |"
+        )
+
+    return "\n".join(markdown_lines)
+
+
+def _extract_pdf_pages(path: str) -> list[str]:
+    reader = PdfReader(path)
+    return [(page.extract_text() or "").strip() for page in reader.pages]
+
+
+def _extract_docx_pages(path: str) -> list[str]:
+    with zipfile.ZipFile(path) as archive:
+        xml_text = archive.read("word/document.xml")
+    root = ElementTree.fromstring(xml_text)
+
+    pages: list[str] = [""]
+    for element in root.iter():
+        tag = element.tag
+        if tag.endswith("}t") and element.text:
+            pages[-1] += element.text
+        elif tag.endswith("}tab"):
+            pages[-1] += "\t"
+        elif tag.endswith("}br") and element.attrib.get(
+            "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}type"
+        ) == "page":
+            pages.append("")
+        elif tag.endswith("}lastRenderedPageBreak"):
+            pages.append("")
+        elif tag.endswith("}p"):
+            pages[-1] += "\n"
+
+    return [page.strip() for page in pages]
+
+
+def _extract_pptx_pages(path: str) -> list[str]:
+    with zipfile.ZipFile(path) as archive:
+        slide_paths = sorted(
+            [
+                name
+                for name in archive.namelist()
+                if name.startswith("ppt/slides/slide") and name.endswith(".xml")
+            ],
+            key=lambda name: int(re.search(r"slide(\d+)\.xml$", name).group(1)),
+        )
+        pages = []
+        for slide_path in slide_paths:
+            root = ElementTree.fromstring(archive.read(slide_path))
+            texts = [node.text for node in root.iter() if node.tag.endswith("}t") and node.text]
+            pages.append("\n".join(texts).strip())
+        return pages
+
+
+def _render_document_preview_markdown(pages: list[str], char_limit: int) -> str:
+    content = []
+    for page_number, page_text in enumerate(pages, 1):
+        content.append(f"[page {page_number}]\n{page_text}\n")
+    combined = "\n".join(content).strip()
+    if len(combined) <= char_limit:
+        return combined
+    return combined[:char_limit] + "..."
+
+
+def _cell_reference_to_indices(cell_ref: str) -> tuple[int, int]:
+    letters = ""
+    numbers = ""
+    for char in cell_ref:
+        if char.isalpha():
+            letters += char
+        elif char.isdigit():
+            numbers += char
+
+    column_index = 0
+    for letter in letters:
+        column_index = column_index * 26 + (ord(letter.upper()) - 64)
+    return int(numbers) - 1, column_index - 1
+
+
+def _extract_xlsx_sheets(
+    path: str,
+    preview_rows: int,
+    preview_columns: int,
+) -> list[tuple[str, list[list[str]], int, int]]:
+    with zipfile.ZipFile(path) as archive:
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in archive.namelist():
+            shared_root = ElementTree.fromstring(archive.read("xl/sharedStrings.xml"))
+            for string_item in shared_root:
+                text = "".join(node.text or "" for node in string_item.iter() if node.tag.endswith("}t"))
+                shared_strings.append(text)
+
+        workbook_root = ElementTree.fromstring(archive.read("xl/workbook.xml"))
+        rels_root = ElementTree.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+        rel_map = {
+            rel.attrib["Id"]: rel.attrib["Target"].lstrip("/")
+            for rel in rels_root
+            if rel.tag.endswith("Relationship")
+        }
+
+        sheets: list[tuple[str, list[list[str]], int, int]] = []
+        for sheet in workbook_root.iter():
+            if not sheet.tag.endswith("}sheet"):
+                continue
+            name = sheet.attrib.get("name", "Sheet")
+            relationship_id = sheet.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+            if not relationship_id or relationship_id not in rel_map:
+                continue
+
+            sheet_path = os.path.join("xl", rel_map[relationship_id])
+            sheet_root = ElementTree.fromstring(archive.read(sheet_path))
+            cells: dict[tuple[int, int], str] = {}
+            max_row = -1
+            max_col = -1
+
+            for cell in sheet_root.iter():
+                if not cell.tag.endswith("}c"):
+                    continue
+                ref = cell.attrib.get("r")
+                if not ref:
+                    continue
+                row_idx, col_idx = _cell_reference_to_indices(ref)
+                value_node = next((child for child in cell if child.tag.endswith("}v")), None)
+                text_node = next((child for child in cell if child.tag.endswith("}is")), None)
+
+                value = ""
+                if text_node is not None:
+                    value = "".join(node.text or "" for node in text_node.iter() if node.tag.endswith("}t"))
+                elif value_node is not None and value_node.text is not None:
+                    if cell.attrib.get("t") == "s":
+                        idx = int(value_node.text)
+                        value = shared_strings[idx] if idx < len(shared_strings) else ""
+                    else:
+                        value = value_node.text
+
+                max_row = max(max_row, row_idx)
+                max_col = max(max_col, col_idx)
+
+                if row_idx < preview_rows and col_idx < preview_columns:
+                    cells[(row_idx, col_idx)] = value
+
+            grid = [["" for _ in range(preview_columns)] for _ in range(preview_rows)]
+            for (r, c), v in cells.items():
+                grid[r][c] = v
+            actual_rows = max_row + 1 if max_row >= 0 else 0
+            actual_columns = max_col + 1 if max_col >= 0 else 0
+            sheets.append((name, grid, actual_rows, actual_columns))
+
+        return sheets
 
 
 # ---------------------------------------------------------------------------
@@ -483,6 +727,140 @@ async def read_file(
         "total_lines": len(lines),
         "content": "".join(lines[start:end]),
     }
+
+
+@app.get(
+    "/files/preview",
+    operation_id="preview_file",
+    summary="Preview a file as markdown",
+    description="Return a markdown preview for text, document, and spreadsheet files.",
+    dependencies=[Depends(verify_api_key)],
+    responses={
+        404: {"description": "File not found."},
+        415: {"description": "Unsupported file type for preview."},
+        401: {"description": "Invalid or missing API key."},
+    },
+)
+async def preview_file(
+    path: str = Query(..., description="Path to the file to preview."),
+    preview_char_limit: int = Query(4000, ge=1),
+    document_preview_char_limit: int = Query(8000, ge=1),
+    sheet_preview_rows: int = Query(20, ge=1),
+    sheet_preview_columns: int = Query(8, ge=1),
+    cell_preview_char_limit: int = Query(120, ge=1),
+):
+    """Build a markdown preview based on file type.
+
+    Supports text/code files, PDF/Word/PowerPoint, and CSV/Excel files.
+    """
+    target = os.path.abspath(path)
+    if not await aiofiles.os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    mime, _ = mimetypes.guess_type(target)
+    mime = mime or "application/octet-stream"
+    preview_kind = _detect_preview_kind(target, mime)
+
+    if preview_kind == "text":
+        try:
+            async with aiofiles.open(target, "r", errors="strict") as f:
+                content = await f.read()
+        except (UnicodeDecodeError, ValueError):
+            raise HTTPException(status_code=415, detail="Failed to decode text file")
+        return {
+            "path": target,
+            "mime": mime,
+            "preview_kind": preview_kind,
+            "markdown": _render_text_preview_markdown(content, preview_char_limit),
+        }
+
+    if preview_kind == "document":
+        extension = os.path.splitext(target)[1].lower()
+
+        def _extract_document_pages() -> list[str]:
+            if extension == ".pdf":
+                return _extract_pdf_pages(target)
+            if extension == ".docx":
+                return _extract_docx_pages(target)
+            if extension == ".pptx":
+                return _extract_pptx_pages(target)
+            raise HTTPException(
+                status_code=415,
+                detail=f"Unsupported document format for preview: {extension}",
+            )
+
+        pages = await asyncio.to_thread(_extract_document_pages)
+        return {
+            "path": target,
+            "mime": mime,
+            "preview_kind": preview_kind,
+            "markdown": _render_document_preview_markdown(
+                pages, document_preview_char_limit
+            ),
+        }
+
+    if preview_kind == "sheet":
+        extension = os.path.splitext(target)[1].lower()
+
+        if extension in {".csv", ".tsv"}:
+            delimiter = "\t" if extension == ".tsv" else ","
+
+            async with aiofiles.open(target, "r", errors="replace", newline="") as f:
+                content = await f.read()
+            rows = [row for row in csv.reader(content.splitlines(), delimiter=delimiter)]
+            markdown = _render_sheet_preview_markdown(
+                sheet_name="Sheet1",
+                rows=rows,
+                preview_rows=sheet_preview_rows,
+                preview_columns=sheet_preview_columns,
+                cell_preview_char_limit=cell_preview_char_limit,
+            )
+            return {
+                "path": target,
+                "mime": mime,
+                "preview_kind": preview_kind,
+                "markdown": markdown,
+            }
+
+        if extension == ".xlsx":
+            sheets = await asyncio.to_thread(
+                _extract_xlsx_sheets,
+                target,
+                sheet_preview_rows,
+                sheet_preview_columns,
+            )
+            if not sheets:
+                markdown = "_No sheets found in workbook._"
+            else:
+                markdown = "\n\n".join(
+                    _render_sheet_preview_markdown(
+                        sheet_name=sheet_name,
+                        rows=rows,
+                        preview_rows=sheet_preview_rows,
+                        preview_columns=sheet_preview_columns,
+                        cell_preview_char_limit=cell_preview_char_limit,
+                        actual_rows=actual_rows,
+                        actual_columns=actual_columns,
+                    )
+                    for sheet_name, rows, actual_rows, actual_columns in sheets
+                )
+
+            return {
+                "path": target,
+                "mime": mime,
+                "preview_kind": preview_kind,
+                "markdown": markdown,
+            }
+
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported spreadsheet format for preview: {extension}",
+        )
+
+    raise HTTPException(
+        status_code=415,
+        detail=f"Unsupported file type for preview: {mime}",
+    )
 
 
 @app.get(
@@ -1574,4 +1952,3 @@ if ENABLE_TERMINAL:
                 pass
             # Clean up session on disconnect
             _cleanup_session(session_id)
-
