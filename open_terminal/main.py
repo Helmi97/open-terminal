@@ -251,9 +251,15 @@ def _render_sheet_preview_markdown(
     preview_rows: int,
     preview_columns: int,
     cell_preview_char_limit: int,
+    actual_rows: Optional[int] = None,
+    actual_columns: Optional[int] = None,
 ) -> str:
-    actual_rows = len(rows)
-    actual_columns = max((len(row) for row in rows), default=0)
+    actual_rows = len(rows) if actual_rows is None else actual_rows
+    actual_columns = (
+        max((len(row) for row in rows), default=0)
+        if actual_columns is None
+        else actual_columns
+    )
     rows_to_show = min(preview_rows, actual_rows)
     columns_to_show = min(preview_columns, actual_columns)
 
@@ -352,7 +358,11 @@ def _cell_reference_to_indices(cell_ref: str) -> tuple[int, int]:
     return int(numbers) - 1, column_index - 1
 
 
-def _extract_xlsx_sheets(path: str) -> list[tuple[str, list[list[str]]]]:
+def _extract_xlsx_sheets(
+    path: str,
+    preview_rows: int,
+    preview_columns: int,
+) -> list[tuple[str, list[list[str]], int, int]]:
     with zipfile.ZipFile(path) as archive:
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in archive.namelist():
@@ -369,7 +379,7 @@ def _extract_xlsx_sheets(path: str) -> list[tuple[str, list[list[str]]]]:
             if rel.tag.endswith("Relationship")
         }
 
-        sheets: list[tuple[str, list[list[str]]]] = []
+        sheets: list[tuple[str, list[list[str]], int, int]] = []
         for sheet in workbook_root.iter():
             if not sheet.tag.endswith("}sheet"):
                 continue
@@ -404,14 +414,18 @@ def _extract_xlsx_sheets(path: str) -> list[tuple[str, list[list[str]]]]:
                     else:
                         value = value_node.text
 
-                cells[(row_idx, col_idx)] = value
                 max_row = max(max_row, row_idx)
                 max_col = max(max_col, col_idx)
 
-            grid = [["" for _ in range(max_col + 1)] for _ in range(max_row + 1)]
+                if row_idx < preview_rows and col_idx < preview_columns:
+                    cells[(row_idx, col_idx)] = value
+
+            grid = [["" for _ in range(preview_columns)] for _ in range(preview_rows)]
             for (r, c), v in cells.items():
                 grid[r][c] = v
-            sheets.append((name, grid))
+            actual_rows = max_row + 1 if max_row >= 0 else 0
+            actual_columns = max_col + 1 if max_col >= 0 else 0
+            sheets.append((name, grid, actual_rows, actual_columns))
 
         return sheets
 
@@ -809,7 +823,12 @@ async def preview_file(
             }
 
         if extension == ".xlsx":
-            sheets = await asyncio.to_thread(_extract_xlsx_sheets, target)
+            sheets = await asyncio.to_thread(
+                _extract_xlsx_sheets,
+                target,
+                sheet_preview_rows,
+                sheet_preview_columns,
+            )
             if not sheets:
                 markdown = "_No sheets found in workbook._"
             else:
@@ -820,8 +839,10 @@ async def preview_file(
                         preview_rows=sheet_preview_rows,
                         preview_columns=sheet_preview_columns,
                         cell_preview_char_limit=cell_preview_char_limit,
+                        actual_rows=actual_rows,
+                        actual_columns=actual_columns,
                     )
-                    for sheet_name, rows in sheets
+                    for sheet_name, rows, actual_rows, actual_columns in sheets
                 )
 
             return {
